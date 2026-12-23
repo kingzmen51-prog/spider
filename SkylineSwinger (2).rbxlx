@@ -1,0 +1,562 @@
+<roblox version="4"><Item class="ServerScriptService"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script"><Properties><string name="Name">GameServer</string><ProtectedString name="Source"><![CDATA[
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+Players.CharacterAutoLoads = false
+
+local remote = Instance.new("RemoteEvent")
+remote.Name = "Pose"
+remote.Parent = RS
+
+local function part(size, cf, color, mat)
+	local p = Instance.new("Part")
+	p.Anchored, p.Size, p.CFrame, p.Color = true, size, cf, color
+	p.Material = mat or Enum.Material.Concrete
+	p.Parent = workspace
+	return p
+end
+
+-- City
+local rng = Random.new(7)
+part(Vector3.new(1600, 4, 1600), CFrame.new(0, -2, 0), Color3.fromRGB(45, 45, 50))
+local colors = {Color3.fromRGB(150,90,70), Color3.fromRGB(90,110,135), Color3.fromRGB(170,165,150), Color3.fromRGB(70,75,90)}
+for x = -6, 6 do
+	for z = -6, 6 do
+		if x ~= 0 or z ~= 0 then
+			local h, w = rng:NextInteger(60, 230), rng:NextInteger(40, 60)
+			local pos = Vector3.new(x * 110, h / 2, z * 110)
+			part(Vector3.new(w, h, w), CFrame.new(pos), colors[rng:NextInteger(1, #colors)])
+			for y = 12, h - 8, 20 do -- window bands
+				part(Vector3.new(w + 0.4, 6, w + 0.4), CFrame.new(pos.X, y, pos.Z), Color3.fromRGB(160,210,235), Enum.Material.Glass)
+			end
+		end
+	end
+end
+
+local function spawnHero(player)
+	if not player.Parent then return end
+	local ok, char = pcall(function()
+		local d = Players:GetHumanoidDescriptionFromUserId(player.UserId)
+		return Players:CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R6)
+	end)
+	if not ok then
+		warn("Avatar failed to load: " .. tostring(char))
+		char = Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
+	end
+	if not player.Parent then return end
+	char.Name = player.Name
+	local animate = char:FindFirstChild("Animate")
+	if animate then animate:Destroy() end
+	char:PivotTo(CFrame.new(rng:NextInteger(-20, 20), 6, rng:NextInteger(-20, 20)))
+	player.Character = char
+	char.Parent = workspace
+	char.HumanoidRootPart:SetNetworkOwner(player)
+	char.Humanoid.Died:Once(function()
+		task.wait(3)
+		spawnHero(player)
+	end)
+end
+
+Players.PlayerAdded:Connect(spawnHero)
+for _, p in Players:GetPlayers() do task.spawn(spawnHero, p) end
+
+remote.OnServerEvent:Connect(function(player, state, anchor)
+	local c = player.Character
+	if not c or type(state) ~= "string" or #state > 20 then return end
+	c:SetAttribute("State", state)
+	c:SetAttribute("Web", typeof(anchor) == "Vector3" and anchor or nil)
+end)
+]]></ProtectedString></Properties></Item></Item><Item class="StarterPlayer"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript"><Properties><string name="Name">HeroClient</string><ProtectedString name="Source"><![CDATA[
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local Run = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local CAS = game:GetService("ContextActionService")
+
+local player = Players.LocalPlayer
+local remote = RS:WaitForChild("Pose")
+local camera = workspace.CurrentCamera
+
+local char, hum, root, gyro
+local state, anchor, length = "Idle", nil, 0
+local swingHeld, sprint = false, false
+local timer, lastJump, wallNormal, zipTarget = 0, 0, nil, nil
+local params = RaycastParams.new()
+params.FilterType = Enum.RaycastFilterType.Exclude
+
+local function setState(s)
+	if s == state then return end
+	state, timer = s, 0
+	remote:FireServer(s, anchor)
+	char:SetAttribute("State", s)
+	char:SetAttribute("Web", anchor)
+end
+
+local function free(on) -- take control away from the Humanoid
+	hum.PlatformStand = on
+	gyro.Enabled = on
+	if not on then hum:ChangeState(Enum.HumanoidStateType.Freefall) end
+end
+
+local function face(dir, up)
+	if dir.Magnitude > 0.1 and math.abs(dir.Unit:Dot(up or Vector3.yAxis)) < 0.99 then
+		gyro.CFrame = CFrame.lookAt(Vector3.zero, dir, up or Vector3.yAxis)
+	end
+end
+
+local boosted, side, launch = false, 1, false
+local function onGround()
+	return root.AssemblyLinearVelocity.Y < 5 and workspace:Raycast(root.Position, Vector3.new(0, -3.6, 0), params) ~= nil
+end
+
+local function findAnchor()
+	local look = camera.CFrame.LookVector * Vector3.new(1, 0, 1)
+	look = look.Magnitude > 0.1 and look.Unit or root.CFrame.LookVector
+	local best, score = nil, math.huge
+	local ideal = root.Position + look * 55 + Vector3.new(0, 55, 0) + look:Cross(Vector3.yAxis) * 25 * side
+	for _, yaw in {0, -25, 25, -50, 50, -80, 80} do
+		for _, pitch in {30, 45, 60, 75} do
+			local d = CFrame.Angles(0, math.rad(yaw), 0):VectorToWorldSpace(look)
+			local p = math.rad(pitch)
+			local hit = workspace:Raycast(root.Position, (d * math.cos(p) + Vector3.yAxis * math.sin(p)) * 180, params)
+			if hit and hit.Position.Y > root.Position.Y + 10 then
+				local s = (hit.Position - ideal).Magnitude
+				if s < score then best, score = hit.Position, s end
+			end
+		end
+	end
+	return best
+end
+
+local function startSwing()
+	local a = findAnchor()
+	if not a then return end
+	anchor, length = a, (a - root.Position).Magnitude
+	if onGround() then root.AssemblyLinearVelocity += Vector3.new(0, 55, 0) end
+	free(true)
+	state = "" -- force resend for the new web
+	setState("Swing")
+	side, boosted = -side, false
+	local look = camera.CFrame.LookVector * Vector3.new(1, 0, 1)
+	local v = root.AssemblyLinearVelocity
+	local out = (root.Position - a).Unit
+	local t = v - out * v:Dot(out)
+	if t:Dot(look) <= 0 then t = look - out * look:Dot(out) end
+	if t.Magnitude > 0.1 then
+		root.AssemblyLinearVelocity = t.Unit * math.clamp(v.Magnitude, 75, 160)
+	end
+end
+
+local function release(boost)
+	if state ~= "Swing" then return end
+	anchor = nil
+	local v = root.AssemblyLinearVelocity
+	root.AssemblyLinearVelocity = v * 1.08 + Vector3.new(0, boost + 35 * math.clamp(v.Y / 80, 0, 1), 0)
+	local rise = v.Magnitude > 80 and v.Y / v.Magnitude or 0
+	if rise > 0.25 and rise < 0.65 then -- perfect release
+		root.AssemblyLinearVelocity += v.Unit * 25
+		setState("TrickP")
+	else
+		setState(v.Magnitude > 60 and ("Trick" .. math.random(1, 4)) or "Fall")
+	end
+end
+
+local function zip()
+	local hit = workspace:Raycast(camera.CFrame.Position, camera.CFrame.LookVector * 300, params)
+	if not hit then return end
+	launch = false
+	zipTarget = hit.Position + hit.Normal * 2 + Vector3.new(0, 2, 0)
+	anchor = hit.Position
+	free(true)
+	state = ""
+	setState("Zip")
+end
+
+local function jumpPressed()
+	if state == "Swing" then
+		release(45)
+	elseif state == "Wall" then
+		root.AssemblyLinearVelocity = wallNormal * 55 + Vector3.new(0, 55, 0)
+		setState("Trick1")
+	elseif state == "Zip" then
+		launch = true
+	elseif (state == "Fall" or state == "Jump" or state == "Dive" or state:find("Trick")) and not boosted then
+		boosted = true
+		local look = (camera.CFrame.LookVector * Vector3.new(1, 0, 1)).Unit
+		local speed = math.max(root.AssemblyLinearVelocity.Magnitude, 110)
+		root.AssemblyLinearVelocity = look * speed + Vector3.new(0, 30, 0)
+		setState("Dash")
+	end
+end
+
+UIS.JumpRequest:Connect(function()
+	local now = os.clock()
+	if root and now - lastJump > 0.2 then jumpPressed() end
+	lastJump = now
+end)
+
+local function bind(name, fn, ...)
+	CAS:BindAction(name, function(_, s)
+		if root and hum.Health > 0 then fn(s == Enum.UserInputState.Begin, s) end
+		return Enum.ContextActionResult.Sink
+	end, false, ...)
+end
+bind("Swing", function(down)
+	swingHeld = down
+	if down then startSwing() else release(20) end
+end, Enum.KeyCode.ButtonR2)
+bind("Zip", function(down) if down then zip() end end, Enum.KeyCode.E, Enum.KeyCode.ButtonL2)
+bind("Sprint", function(down) sprint = down end, Enum.KeyCode.LeftShift, Enum.KeyCode.ButtonL3)
+local function trick(down)
+	if down and not onGround() and state ~= "Swing" and state ~= "Zip" and state ~= "Wall" then
+		setState("Trick" .. math.random(1, 4))
+	end
+end
+bind("Trick", trick, Enum.KeyCode.F, Enum.KeyCode.ButtonX)
+
+local function swing(down)
+	if not root or hum.Health <= 0 then return end
+	swingHeld = down
+	if down then startSwing() else release(20) end
+end
+UIS.InputBegan:Connect(function(i, used)
+	if not used and i.UserInputType == Enum.UserInputType.MouseButton1 and UIS:GetLastInputType() ~= Enum.UserInputType.Touch then swing(true) end
+end)
+UIS.InputEnded:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 and swingHeld then swing(false) end
+end)
+
+if UIS.TouchEnabled then
+	local pg = player:WaitForChild("PlayerGui")
+	pg.ScreenOrientation = Enum.ScreenOrientation.LandscapeSensor
+	local gui = Instance.new("ScreenGui")
+	gui.Name, gui.ResetOnSpawn, gui.Parent = "Touch", false, pg
+	local shift = camera.ViewportSize.Y > 500 and Vector2.new(-60, -130) or Vector2.zero
+	local color = Color3.fromRGB(20, 130, 140)
+	local function button(text, x, y, size, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(size, size)
+		b.Position = UDim2.new(1, x + shift.X, 1, y + shift.Y)
+		b.Text, b.TextSize, b.Font = text, 16, Enum.Font.GothamBold
+		b.TextColor3, b.BackgroundColor3, b.BackgroundTransparency = Color3.new(1, 1, 1), color, 0.3
+		Instance.new("UICorner", b).CornerRadius = UDim.new(1, 0)
+		b.Parent = gui
+		local finger
+		b.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.Touch and not finger then
+				finger = i
+				fn(true, b)
+			end
+		end)
+		UIS.InputEnded:Connect(function(i) -- still fires if the thumb slides off
+			if i == finger then
+				finger = nil
+				fn(false, b)
+			end
+		end)
+	end
+	button("SWING", -110, -180, 80, swing)
+	button("ZIP", -185, -100, 64, function(down) if down and root then zip() end end)
+	button("DIVE", -205, -175, 60, function(down, b) -- tap on, tap off
+		if down then
+			sprint = not sprint
+			b.BackgroundColor3 = sprint and Color3.fromRGB(230, 140, 30) or color
+		end
+	end)
+	button("TRICK", -90, -250, 56, function(down) if root then trick(down) end end)
+
+	local dot = Instance.new("Frame") -- zip aim point
+	dot.AnchorPoint, dot.Position = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5)
+	dot.Size, dot.BorderSizePixel, dot.Parent = UDim2.fromOffset(6, 6), 0, gui
+	gui.ScreenInsets = Enum.ScreenInsets.None
+end
+
+local function setup(c)
+	root = nil
+	char = c
+	hum = c:WaitForChild("Humanoid")
+	local r = c:WaitForChild("HumanoidRootPart")
+	params.FilterDescendantsInstances = {c}
+	local att = Instance.new("Attachment", r)
+	gyro = Instance.new("AlignOrientation")
+	gyro.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	gyro.Attachment0, gyro.Responsiveness, gyro.MaxTorque = att, 30, 1e7
+	gyro.Enabled, gyro.Parent = false, r
+	camera.CameraSubject = hum
+	state, anchor, swingHeld, root = "Idle", nil, false, r
+end
+player.CharacterAdded:Connect(setup)
+if player.Character then setup(player.Character) end
+
+Run.Heartbeat:Connect(function(dt)
+	if not root or hum.Health <= 0 then return end
+	timer += dt
+	local v = root.AssemblyLinearVelocity
+	local grounded = onGround()
+	if grounded then boosted = false end
+	local move = hum.MoveDirection
+	hum.WalkSpeed = sprint and 42 or 20
+	camera.FieldOfView += (70 + math.clamp((v.Magnitude - 40) / 4, 0, 30) - camera.FieldOfView) * math.min(dt * 5, 1)
+
+	if state == "Swing" then
+		local offset = root.Position - anchor
+		local dist, out = offset.Magnitude, offset.Unit
+		-- keep the bottom of the arc off the street
+		length = math.max(20, length - math.max(0, length - (anchor.Y - 12)) * dt * 4)
+		if dist > length then
+			v -= out * math.max(0, v:Dot(out))
+			v -= out * math.min((dist - length) * 4, 60)
+		end
+		v += Vector3.new(0, (v.Y < 0 and -65 or 25) * dt, 0) -- heavy drop, floaty rise
+		local flat = v * Vector3.new(1, 0, 1)
+		local want = camera.CFrame.LookVector * Vector3.new(1, 0, 1) + move * 0.8
+		if flat.Magnitude > 1 and want.Magnitude > 0.1 and flat.Unit:Dot(want.Unit) > -0.7 then
+			local dir = flat.Unit:Lerp(want.Unit, math.min(dt * 2.2, 1)).Unit
+			v = dir * flat.Magnitude + Vector3.new(0, v.Y, 0)
+		end
+		if v.Magnitude > 1 and v.Magnitude < 130 then v += v.Unit * 35 * dt end
+		if v.Magnitude > 170 then v = v.Unit * 170 end
+		if timer > 0.2 and workspace:Raycast(root.Position, Vector3.new(0, -14, 0), params) then
+			length = math.max(18, length - 45 * dt)
+			v += Vector3.new(0, 140 * dt, 0)
+		end
+		local wall = flat.Magnitude > 20 and workspace:Raycast(root.Position, flat.Unit * 30, params)
+		if wall then v += wall.Normal * 110 * dt end
+		root.AssemblyLinearVelocity = v
+		face(v, -out)
+		if (timer > 0.4 and v.Y > 0 and offset:Dot(v) > 0 and out.Y > -0.55) or root.Position.Y > anchor.Y - 5 or (timer > 0.5 and grounded) then release(20) end
+	elseif state == "Zip" then
+		local d = zipTarget - root.Position
+		root.AssemblyLinearVelocity = d.Unit * 170
+		face(d)
+		if d.Magnitude < 8 or timer > 2 then
+			anchor = nil
+			local look = camera.CFrame.LookVector * Vector3.new(1, 0, 1)
+			root.AssemblyLinearVelocity = launch and look.Unit * 140 + Vector3.new(0, 85, 0) or d.Unit * 30 + Vector3.new(0, 45, 0)
+			setState("Trick2")
+		end
+	elseif state == "Wall" then
+		local hit = workspace:Raycast(root.Position, -wallNormal * 5, params)
+		if not hit then -- reached the top or an edge
+			root.AssemblyLinearVelocity = -wallNormal * 25 + Vector3.new(0, 50, 0)
+			setState("Trick1")
+		else
+			local side = Vector3.yAxis:Cross(wallNormal)
+			local climb = -move:Dot(wallNormal)
+			local wallVel = (Vector3.yAxis * climb + side * move:Dot(side)) * (sprint and 60 or 30)
+			root.AssemblyLinearVelocity = wallVel - wallNormal * 4
+			face(wallVel.Magnitude > 2 and wallVel or Vector3.yAxis, wallNormal)
+			char:SetAttribute("WallMoving", wallVel.Magnitude > 2)
+			if grounded and climb < -0.3 then free(false) setState("Idle") end
+		end
+	else
+		local hit = move.Magnitude > 0.1 and workspace:Raycast(root.Position, move * 3.5, params)
+		if hit and math.abs(hit.Normal.Y) < 0.2 and (not grounded or sprint) then
+			wallNormal = hit.Normal
+			free(true)
+			setState("Wall")
+		elseif grounded and not (state:find("Trick") and timer < 0.2) then
+			if hum.PlatformStand then free(false) end
+			if state == "Fall" or state == "Dive" or state:find("Trick") then
+				setState("Land")
+			elseif state ~= "Land" or timer > 0.45 then
+				local speed = (v * Vector3.new(1, 0, 1)).Magnitude
+				setState(speed > 30 and "Sprint" or speed > 14 and "Run" or speed > 1 and "Walk" or "Idle")
+			end
+		elseif not grounded then
+			if hum.PlatformStand and state ~= "Dive" then face(v * Vector3.new(1, 0, 1)) end
+			if sprint then
+				if state ~= "Dive" then free(true) setState("Dive") end
+				face(camera.CFrame.LookVector * Vector3.new(1, 0, 1))
+				root.AssemblyLinearVelocity = v - Vector3.new(0, 90 * dt, 0)
+			elseif state == "Dive" then
+				setState("Fall")
+			elseif (not state:find("Trick") or timer > 0.7) and (state ~= "Dash" or timer > 0.35) then
+				setState(v.Y > 5 and "Jump" or "Fall")
+			end
+			if swingHeld and timer > 0.25 and v.Y < 0 then startSwing() end
+		end
+	end
+end)
+
+local roll, lookedAt = 0, 0
+UIS.InputChanged:Connect(function(i, used)
+	local t = i.UserInputType
+	if (t == Enum.UserInputType.Touch and not used)
+		or (t == Enum.UserInputType.MouseMovement and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2))
+		or (i.KeyCode == Enum.KeyCode.Thumbstick2 and i.Position.Magnitude > 0.2) then
+		lookedAt = os.clock()
+	end
+end)
+Run:BindToRenderStep("SwingCam", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	if not root then return end
+	local goal = 0
+	if state == "Swing" and anchor then
+		goal = camera.CFrame:PointToObjectSpace(anchor).X > 0 and -0.09 or 0.09
+	end
+	roll += (goal - roll) * math.min(dt * 4, 1)
+	hum.CameraOffset = hum.CameraOffset:Lerp(Vector3.new(0, state == "Swing" and 1.5 or 0, 0), math.min(dt * 4, 1))
+	local flat = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
+	if os.clock() - lookedAt > 1.2 and flat.Magnitude > 35 and state ~= "Wall" then
+		local look = camera.CFrame.LookVector
+		local turn = math.atan2(-flat.X, -flat.Z) - math.atan2(-look.X, -look.Z)
+		turn = math.atan2(math.sin(turn), math.cos(turn)) * math.min(dt * 1.6, 1)
+		local focus = camera.Focus.Position
+		camera.CFrame = CFrame.new(focus) * CFrame.Angles(0, turn, 0) * CFrame.new(-focus) * camera.CFrame
+	end
+	camera.CFrame *= CFrame.Angles(0, 0, roll)
+end)
+
+-- Procedural R6 animations, run for every player so everyone sees them
+local A, sin, cos, pi = CFrame.Angles, math.sin, math.cos, math.pi
+local function R(fwd, out) return A(-(out or 0), 0, fwd) end
+local function L(fwd, out) return A(-(out or 0), 0, -fwd) end
+local function body(lean, roll, spin, up) return CFrame.new(0, 0, up or 0) * A(lean or 0, roll or 0, spin or 0) end
+
+local function pose(s, t, c, left)
+	-- returns root, neck, right arm, left arm, right leg, left leg
+	if s == "Walk" or s == "Run" or s == "Sprint" then
+		local f = s == "Walk" and 8 or s == "Run" and 12 or 16
+		local a = s == "Walk" and 0.6 or s == "Run" and 1 or 1.3
+		local w = sin(t * f) * a
+		return body(a * 0.25, 0, sin(t * f) * 0.1, math.abs(w) * 0.15), A(-a * 0.2, 0, 0), R(-w), L(w), R(w), L(-w)
+	elseif s == "Jump" then
+		return body(0.1), A(-0.2, 0, 0), R(2.6, 0.3), L(0.6, 0.5), R(1.1), L(-0.2)
+	elseif s == "Fall" then
+		local w = sin(t * 6) * 0.15
+		return body(0.2), A(0.2, 0, 0), R(0.5 + w, 1.5), L(0.5 - w, 1.5), R(0.5 - w, 0.2), L(-0.2 + w, 0.2)
+	elseif s == "Swing" then
+		local k = math.clamp(c.HumanoidRootPart.AssemblyLinearVelocity.Y / 60, -1, 1)
+		local lean, tilt, neck = -k * 0.7, sin(t * 2) * 0.15 + (left and -0.25 or 0.25), A(-0.3, 0, 0)
+		local free = k < 0 and -0.6 or 0.9 -- trails on the drop, reaches on the rise
+		local front = k < 0 and -0.4 or 1.5 -- legs trail, then kick through
+		local back = k < 0 and -0.7 or 0.4
+		if left then
+			return body(lean, tilt), neck, R(free, 0.9), L(3, 0.1), R(back, 0.15), L(front, 0.05)
+		end
+		return body(lean, tilt), neck, R(3, 0.1), L(free, 0.9), R(front, 0.05), L(back, 0.15)
+	elseif s == "Dive" then
+		return body(1.6, 0, t * 1.5), A(-1, 0, 0), R(-0.2, 0.15), L(-0.2, 0.15), R(0, 0.05), L(0, 0.05)
+	elseif s == "Zip" or s == "Dash" then
+		return body(1.3), A(-0.9, 0, 0), R(3.1), L(3.1), R(-0.3), L(0.4)
+	elseif s == "Wall" then
+		local w = c:GetAttribute("WallMoving") and sin(t * 14) or 0
+		return body(0.5, 0, 0, -0.6), A(-0.6, 0, 0), R(2 + w, 0.6), L(2 - w, 0.6), R(0.8 - w, 0.6), L(0.8 + w, 0.6)
+	elseif s == "Land" then
+		local p = math.min(t / 0.45, 1)
+		return body(p * 2 * pi, 0, 0, -sin(p * pi) * 1.2), A(0.3, 0, 0), R(1.4), L(1.4), R(1.5), L(1.5)
+	elseif s:find("Trick") then
+		local p = math.min(t / 0.7, 1)
+		local turn = (1 - cos(p * pi)) * pi
+		if s == "Trick1" then -- front flip tuck
+			return body(turn), A(0.4, 0, 0), R(1.2), L(1.2), R(1.8), L(1.8)
+		elseif s == "Trick2" then -- corkscrew
+			return body(0.3, 0, turn), A(0, 0, 0), R(0, 1.6), L(0, 1.6), R(0, 0.1), L(0.6)
+		elseif s == "Trick3" then -- barrel roll
+			return body(0.4, turn), A(0, 0, 0), R(3), L(-0.5, 0.4), R(1), L(-0.4)
+		end
+		return body(-turn), A(-0.4, 0, 0), R(2.8, 0.9), L(2.8, 0.9), R(-0.2, 0.7), L(-0.2, 0.7) -- back flip
+	end
+	local b = sin(t * 2) * 0.05
+	return body(0.05, 0, 0, b), A(-b, 0, sin(t * 0.7) * 0.3), R(0.1, 0.15 + b), L(0.1, 0.15 + b), R(0, 0.1), L(0, 0.1)
+end
+
+local SMOKE = "rbxasset://textures/particles/smoke_main.dds"
+local SPARK = "rbxasset://textures/particles/sparkles_main.dds"
+local function emitter(parent, texture, size, life, speed, rate)
+	local e = Instance.new("ParticleEmitter")
+	e.Texture, e.Lifetime, e.Speed = texture, NumberRange.new(life * 0.6, life), NumberRange.new(speed * 0.5, speed)
+	e.Size = NumberSequence.new(size, 0)
+	e.Transparency = NumberSequence.new(0.2, 1)
+	e.SpreadAngle, e.Rate, e.Enabled = Vector2.new(180, 180), rate, false
+	e.LightEmission, e.Parent = 0.6, parent
+	return e
+end
+local function attach(parent, pos)
+	local a = Instance.new("Attachment")
+	a.Position, a.Parent = pos, parent
+	return a
+end
+local function makeFx(c, hrp)
+	local fx = {trails = {}}
+	for _, name in {"Left Arm", "Right Arm", "Left Leg", "Right Leg"} do
+		local limb = c:FindFirstChild(name)
+		if limb then
+			local t = Instance.new("Trail")
+			t.Attachment0 = attach(limb, Vector3.new(0, -0.6, 0))
+			t.Attachment1 = attach(limb, Vector3.new(0, -1.1, 0))
+			t.Lifetime, t.LightEmission, t.Enabled = 0.35, 1, false
+			t.Transparency = NumberSequence.new(0.3, 1)
+			t.Color = ColorSequence.new(Color3.fromRGB(120, 230, 255), Color3.new(1, 1, 1))
+			t.Parent = hrp
+			table.insert(fx.trails, t)
+		end
+	end
+	local centre = attach(hrp, Vector3.zero)
+	fx.wind = emitter(centre, SPARK, 0.5, 0.5, 14, 45)
+	fx.burst = emitter(centre, SPARK, 1.6, 0.6, 35, 0)
+	fx.dust = emitter(attach(hrp, Vector3.new(0, -2.8, 0)), SMOKE, 3, 0.7, 18, 25)
+	fx.splat = emitter(attach(workspace.Terrain, Vector3.zero), SMOKE, 2.5, 0.5, 14, 0)
+	c.Destroying:Once(function() fx.splat.Parent:Destroy() end)
+	return fx
+end
+
+local data = {}
+Run.PreSimulation:Connect(function(dt)
+	for _, p in Players:GetPlayers() do
+		local c = p.Character
+		local torso = c and c:FindFirstChild("Torso")
+		local hrp = c and c:FindFirstChild("HumanoidRootPart")
+		if not (torso and hrp) then continue end
+		local s = c:GetAttribute("State") or "Idle"
+		local d = data[c]
+		if not d then
+			d = {t = 0, s = s}
+			data[c] = d
+			local web = Instance.new("Part")
+			web.Anchored, web.CanCollide, web.CanQuery, web.Material = true, false, false, Enum.Material.Neon
+			web.Color, web.Transparency, web.Parent = Color3.new(1, 1, 1), 1, c
+			d.web = web
+			d.fx = makeFx(c, hrp)
+		end
+		local a = c:GetAttribute("Web")
+		if d.s ~= s or d.a ~= a then
+			local fx = d.fx
+			if a and (s == "Swing" or s == "Zip") then -- web hits the wall
+				fx.splat.Parent.WorldPosition = a
+				fx.splat:Emit(18)
+			end
+			if s == "TrickP" then fx.burst:Emit(45)
+			elseif s == "Dash" or s == "Zip" then fx.burst:Emit(20)
+			elseif s == "Land" then fx.dust:Emit(35) end
+			d.s, d.a, d.t = s, a, 0
+			d.left = a ~= nil and s == "Swing" and hrp.CFrame:PointToObjectSpace(a).X < 0
+		end
+		d.t += dt
+		local joints = {hrp:FindFirstChild("RootJoint"), torso:FindFirstChild("Neck"), torso:FindFirstChild("Right Shoulder"),
+			torso:FindFirstChild("Left Shoulder"), torso:FindFirstChild("Right Hip"), torso:FindFirstChild("Left Hip")}
+		local target = {pose(s, d.t, c, d.left)}
+		local spinning = s:find("Trick") or s == "Land" or s == "Dive"
+		for i, j in joints do
+			d[i] = (spinning and i == 1) and target[i] or (d[i] or CFrame.identity):Lerp(target[i], math.min(dt * 14, 1))
+			j.Transform = d[i]
+		end
+		local speed = hrp.AssemblyLinearVelocity.Magnitude
+		for _, t in d.fx.trails do t.Enabled = speed > 70 end
+		d.fx.wind.Enabled = speed > 90
+		d.fx.dust.Enabled = s == "Wall" and c:GetAttribute("WallMoving") == true
+		local arm = c:FindFirstChild(d.left and "Left Arm" or "Right Arm")
+		if a and arm and (s == "Swing" or s == "Zip") then
+			local hand = (arm.CFrame * CFrame.new(0, -1, 0)).Position
+			local tip = hand:Lerp(a, math.min(d.t / 0.12, 1)) -- web shoots out
+			d.web.Size = Vector3.new(0.15, 0.15, (tip - hand).Magnitude)
+			d.web.CFrame = CFrame.lookAt((tip + hand) / 2, a)
+			d.web.Transparency = 0
+		else
+			d.web.Transparency = 1
+		end
+	end
+	for c in data do
+		if not c.Parent then data[c] = nil end
+	end
+end)
+]]></ProtectedString></Properties></Item></Item></Item></roblox>
